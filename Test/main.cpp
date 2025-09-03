@@ -28,7 +28,6 @@ struct JobQueueHost
 	uint32_t capacity;		// ring buffer capacity
 	T jobs[QUEUE_CAPACITY];
 };
-
 // Device code to be JIT-compiled with orortc
 static const char* kDeviceSource = R"(
 
@@ -39,9 +38,7 @@ static const char* kDeviceSource = R"(
 #ifndef QUEUE_CAPACITY
 #define QUEUE_CAPACITY 4096
 #endif
-
 typedef int T;
-
 // Device JobQueue (layout must match host)
 template <typename U>
 struct JobQueue {
@@ -50,7 +47,6 @@ struct JobQueue {
     unsigned int capacity;
     U jobs[QUEUE_CAPACITY];
 };
-
 // Variant number two (correct), specialized to T=int and jobGranularity=32
 __device__ __forceinline__ int dequeueWgConsumersOnly(JobQueue<T>* qs,
                                                       const int laneIdx,
@@ -58,41 +54,31 @@ __device__ __forceinline__ int dequeueWgConsumersOnly(JobQueue<T>* qs,
                                                       int& jobIdx,
                                                       int& jobsLeft)
 {
-    unsigned int job_head;
-    const int nJobs = 32; // jobGranularity = 32
-
-    // Fast path
-    {
+    uint32_t job_head;
+    int nJobs = 32;
+#if 1
+    { // fast path
         jobIdx = blockIdx.x % MAX_JOB_TYPES;
         JobQueue<T>* q = &qs[jobIdx];
-        unsigned int head = 0;
-        unsigned int jobCount = 0;
+        uint32_t jobCount = 0;
         const int controlThreadIdx = 0;
-
-        if (laneIdx == controlThreadIdx) {
-            head = atomicAdd(&(q->dequeued_head), (unsigned int)nJobs);
-            unsigned int tail = q->enqueued_tail;
-            jobCount = (tail > head) ? (tail - head) : 0;
+        if( laneIdx == controlThreadIdx )
+        {
+         job_head = atomicAdd( &q->dequeued_head, 32 );
         }
-
-        // Broadcast jobCount
-        jobCount = __shfl(jobCount, controlThreadIdx);
-
-        if ((unsigned int)nJobs <= jobCount) {
-            jobsLeft = 1;
-            // Broadcast head
-            job_head = __shfl(head, controlThreadIdx);
-
-            // Each lane picks one job from the reserved window
-            jobOut = q->jobs[(job_head + (unsigned int)laneIdx) % q->capacity];
-            return nJobs;
+        job_head = __shfl( job_head, controlThreadIdx );
+        if( job_head < q->enqueued_tail )
+        {
+         jobsLeft = 1;
+         jobOut = qs[jobIdx].jobs[( job_head + laneIdx ) % qs[jobIdx].capacity];
+         return nJobs;
         }
     }
-
+#endif
+ 
     jobsLeft = 0;
     return 0;
 }
-
 extern "C" __global__
 void DequeueKernelInt32(struct JobQueue<T>* qs) {
     const int lane = threadIdx.x;
@@ -103,13 +89,11 @@ void DequeueKernelInt32(struct JobQueue<T>* qs) {
 }
 
 )";
-
 int main( int argc, char** argv )
 {
 	bool testErrorFlag = false;
 	// Select backend (HIP/CUDA) via command-line, like in Orochi samples
 	oroApi api = getApiType( argc, argv );
-
 	// Initialize Orochi: note the signature is (api, flags)
 	int init = oroInitialize( api, 0 );
 	if( init != 0 )
@@ -118,14 +102,12 @@ int main( int argc, char** argv )
 		return -1;
 	}
 	printf( ">> executing on %s\n", ( api == ORO_API_HIP ) ? "hip" : "cuda" );
-
 	// Create context and get device
 	ERROR_CHECK( oroInit( 0 ) );
 	oroDevice device = 0;
 	ERROR_CHECK( oroDeviceGet( &device, 0 ) );
 	oroCtx ctx = nullptr;
 	ERROR_CHECK( oroCtxCreate( &ctx, 0, device ) );
-
 	// Optional: print device properties
 	{
 		oroDeviceProp props{};
@@ -149,7 +131,6 @@ int main( int argc, char** argv )
 		// Pass our constants to ensure host/device match
 		opts.push_back( "-DMAX_JOB_TYPES=32" );
 		opts.push_back( "-DQUEUE_CAPACITY=4096" );
-
 		orortcResult comp = orortcCompileProgram( prog, (int)opts.size(), opts.data() );
 		if( comp != ORORTC_SUCCESS )
 		{
@@ -174,7 +155,6 @@ int main( int argc, char** argv )
 		std::vector<char> codec( codeSize );
 		ERROR_CHECK( orortcGetCode( prog, codec.data() ) );
 		ERROR_CHECK( orortcDestroyProgram( &prog ) );
-
 		oroModule module;
 		ERROR_CHECK( oroModuleLoadData( &module, codec.data() ) );
 		ERROR_CHECK( oroModuleGetFunction( &function, module, funcName ) );
@@ -199,11 +179,9 @@ int main( int argc, char** argv )
 	size_t bytes = sizeof( JobQueueHost<T> ) * MAX_JOB_TYPES;
 	ERROR_CHECK( oroMalloc( (oroDeviceptr*)&dqs, bytes ) );
 	ERROR_CHECK( oroMemcpyHtoD( (oroDeviceptr)dqs, hqs.data(), bytes ) );
-
 	// Launch kernel
 	oroStream stream;
 	ERROR_CHECK( oroStreamCreate( &stream ) );
-
 	// Optional timing
 	oroEvent start, stop;
 	ERROR_CHECK( oroEventCreateWithFlags( &start, 0 ) );
@@ -215,10 +193,8 @@ int main( int argc, char** argv )
 										THREADS, 1, 1,			// block
 										0,						// sharedMemBytes
 										stream, (void**)args, nullptr ) );
-
 	ERROR_CHECK( oroEventRecord( stop, stream ) );
 	ERROR_CHECK( oroDeviceSynchronize() );
-
 	// Copy back results
 	ERROR_CHECK( oroMemcpyDtoH( hqs.data(), (oroDeviceptr)dqs, bytes ) );
 
@@ -240,7 +216,6 @@ int main( int argc, char** argv )
 	ERROR_CHECK( oroEventDestroy( stop ) );
 	ERROR_CHECK( oroStreamDestroy( stream ) );
 	ERROR_CHECK( oroFree( (oroDeviceptr)dqs ) );
-
 	std::printf( "Result: %s\n", ok ? "PASS" : "FAIL" );
 	return ok ? 0 : -1;
 }
