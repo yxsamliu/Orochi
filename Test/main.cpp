@@ -1,137 +1,246 @@
-//
-// Copyright (c) 2021-2022 Advanced Micro Devices, Inc. All rights reserved.
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in
-// all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-// THE SOFTWARE.
-//
-
 #include <Orochi/Orochi.h>
-#include <Test/Common.h>
-#include "../UnitTest/demoErrorCodes.h"
+#include <Test/Common.h> // for ERROR_CHECK and getApiType
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
 
-int main(int argc, char** argv )
+// Match your scenario
+#ifndef MAX_JOB_TYPES
+#define MAX_JOB_TYPES 32
+#endif
+
+#ifndef QUEUE_CAPACITY
+#define QUEUE_CAPACITY 4096
+#endif
+
+// Launch configuration
+constexpr int BLOCKS = 960;
+constexpr int THREADS = 32;			// assume wave/warp size 32
+constexpr int JOB_GRANULARITY = 32; // variant 2 uses 32 here
+
+// Host-side JobQueue (must match device layout/defines exactly)
+template<typename T>
+struct JobQueueHost
+{
+	uint32_t dequeued_head; // incremented by consumers
+	uint32_t enqueued_tail; // set by producer
+	uint32_t capacity;		// ring buffer capacity
+	T jobs[QUEUE_CAPACITY];
+};
+
+// Device code to be JIT-compiled with orortc
+static const char* kDeviceSource = R"(
+
+#ifndef MAX_JOB_TYPES
+#define MAX_JOB_TYPES 32
+#endif
+
+#ifndef QUEUE_CAPACITY
+#define QUEUE_CAPACITY 4096
+#endif
+
+typedef int T;
+
+// Device JobQueue (layout must match host)
+template <typename U>
+struct JobQueue {
+    unsigned int dequeued_head;
+    unsigned int enqueued_tail;
+    unsigned int capacity;
+    U jobs[QUEUE_CAPACITY];
+};
+
+// Variant number two (correct), specialized to T=int and jobGranularity=32
+__device__ __forceinline__ int dequeueWgConsumersOnly(JobQueue<T>* qs,
+                                                      const int laneIdx,
+                                                      T& jobOut,
+                                                      int& jobIdx,
+                                                      int& jobsLeft)
+{
+    unsigned int job_head;
+    const int nJobs = 32; // jobGranularity = 32
+
+    // Fast path
+    {
+        jobIdx = blockIdx.x % MAX_JOB_TYPES;
+        JobQueue<T>* q = &qs[jobIdx];
+        unsigned int head = 0;
+        unsigned int jobCount = 0;
+        const int controlThreadIdx = 0;
+
+        if (laneIdx == controlThreadIdx) {
+            head = atomicAdd(&(q->dequeued_head), (unsigned int)nJobs);
+            unsigned int tail = q->enqueued_tail;
+            jobCount = (tail > head) ? (tail - head) : 0;
+        }
+
+        // Broadcast jobCount
+        jobCount = __shfl(jobCount, controlThreadIdx);
+
+        if ((unsigned int)nJobs <= jobCount) {
+            jobsLeft = 1;
+            // Broadcast head
+            job_head = __shfl(head, controlThreadIdx);
+
+            // Each lane picks one job from the reserved window
+            jobOut = q->jobs[(job_head + (unsigned int)laneIdx) % q->capacity];
+            return nJobs;
+        }
+    }
+
+    jobsLeft = 0;
+    return 0;
+}
+
+extern "C" __global__
+void DequeueKernelInt32(struct JobQueue<T>* qs) {
+    const int lane = threadIdx.x;
+    int jobIdx = -1;
+    int jobsLeft = 0;
+    T jobOut = 0;
+    (void)dequeueWgConsumersOnly(qs, lane, jobOut, jobIdx, jobsLeft);
+}
+
+)";
+
+int main( int argc, char** argv )
 {
 	bool testErrorFlag = false;
+	// Select backend (HIP/CUDA) via command-line, like in Orochi samples
 	oroApi api = getApiType( argc, argv );
 
-	int a = oroInitialize( api, 0 );
-	if( a != 0 )
+	// Initialize Orochi: note the signature is (api, flags)
+	int init = oroInitialize( api, 0 );
+	if( init != 0 )
 	{
-		printf("initialization failed\n");
-		return OROCHI_TEST_RETCODE__ERROR;
+		printf( "initialization failed\n" );
+		return -1;
 	}
-	printf( ">> executing on %s\n", ( api == ORO_API_HIP )? "hip":"cuda" );
+	printf( ">> executing on %s\n", ( api == ORO_API_HIP ) ? "hip" : "cuda" );
 
-	printf(">> testing initialization\n");
-	ERROR_CHECK(oroInit( 0 ));
+	// Create context and get device
+	ERROR_CHECK( oroInit( 0 ) );
 	oroDevice device = 0;
-	ERROR_CHECK(oroDeviceGet( &device, 0 ));
+	ERROR_CHECK( oroDeviceGet( &device, 0 ) );
 	oroCtx ctx = nullptr;
-	ERROR_CHECK(oroCtxCreate( &ctx, 0, device ));
+	ERROR_CHECK( oroCtxCreate( &ctx, 0, device ) );
 
-	printf(">> testing device props\n");
+	// Optional: print device properties
 	{
-		oroDeviceProp props;
-		ERROR_CHECK(oroGetDeviceProperties( &props, device ));
-		printf("executing on %s (%s)\n", props.name, props.gcnArchName );
-		int v = 0;
-		ERROR_CHECK(oroDriverGetVersion( &v ));
-		printf("running on driver: %d\n", v);
+		oroDeviceProp props{};
+		ERROR_CHECK( oroGetDeviceProperties( &props, device ) );
+		printf( "executing on %s (%s)\n", props.name, props.gcnArchName );
+		int drv = 0;
+		ERROR_CHECK( oroDriverGetVersion( &drv ) );
+		printf( "running on driver: %d\n", drv );
 	}
-	printf(">> testing kernel execution\n");
+
+	// Runtime-compile the device code with orortc
+	oroFunction function;
 	{
-		oroFunction function;
+		const char* funcName = "DequeueKernelInt32";
+		orortcProgram prog = nullptr;
+
+		ERROR_CHECK( orortcCreateProgram( &prog, kDeviceSource, "dequeue_kernel.cu", 0, nullptr, nullptr ) );
+
+		std::vector<const char*> opts;
+		opts.push_back( "--std=c++14" );
+		// Pass our constants to ensure host/device match
+		opts.push_back( "-DMAX_JOB_TYPES=32" );
+		opts.push_back( "-DQUEUE_CAPACITY=4096" );
+
+		orortcResult comp = orortcCompileProgram( prog, (int)opts.size(), opts.data() );
+		if( comp != ORORTC_SUCCESS )
 		{
-			const char* code = "extern \"C\" __global__ void testKernel( int* __restrict__ a )"
-			"{"
-				"int tid = threadIdx.x;"
-				"atomicAdd( a, tid );"
-			"}";
-			const char* funcName = "testKernel";
-			orortcProgram prog = nullptr;
-			
-			ERROR_CHECK(orortcCreateProgram( &prog, code, funcName, 0, 0, 0 ));
-			std::vector<const char*> opts; 
-			opts.push_back( "-I ../" );
-
-			orortcResult e = orortcCompileProgram( prog, opts.size(), opts.data() );
-			if( e != ORORTC_SUCCESS )
+			std::puts( "orortcCompileProgram FAILED, log:" );
+			size_t logSize = 0;
+			orortcGetProgramLogSize( prog, &logSize );
+			if( logSize )
 			{
-				std::cout << "orortcCompileProgram FAILED, log:\n";
-
-				size_t logSize = 0;
-				orortcGetProgramLogSize(prog, &logSize);
-				if (logSize) 
-				{
-					std::string log(logSize, '\0');
-					orortcGetProgramLog(prog, &log[0]);
-					std::cout << log << '\n';
-				}
-				else
-				{
-					std::cout << "<NO LOG GENERATED>\n";
-				}
-				return OROCHI_TEST_RETCODE__ERROR;
+				std::string log( logSize, '\0' );
+				orortcGetProgramLog( prog, &log[0] );
+				std::puts( log.c_str() );
 			}
-			size_t codeSize = 0;
-			ERROR_CHECK(orortcGetCodeSize(prog, &codeSize));
-
-			std::vector<char> codec(codeSize);
-			ERROR_CHECK(orortcGetCode(prog, codec.data()));
-			ERROR_CHECK(orortcDestroyProgram(&prog));
-			oroModule module;
-			ERROR_CHECK(oroModuleLoadData(&module, codec.data()));
-			ERROR_CHECK(oroModuleGetFunction(&function, module, funcName));		
+			else
+			{
+				std::puts( "<NO LOG GENERATED>" );
+			}
+			return -1;
 		}
 
-		oroStream stream;
-		ERROR_CHECK(oroStreamCreate( &stream ));
-		
-		oroEvent start, stop;
-		ERROR_CHECK(oroEventCreateWithFlags( &start, 0 ));
-		ERROR_CHECK(oroEventCreateWithFlags( &stop, 0 ));
-		ERROR_CHECK(oroEventRecord( start, stream ));
+		size_t codeSize = 0;
+		ERROR_CHECK( orortcGetCodeSize( prog, &codeSize ) );
+		std::vector<char> codec( codeSize );
+		ERROR_CHECK( orortcGetCode( prog, codec.data() ) );
+		ERROR_CHECK( orortcDestroyProgram( &prog ) );
 
-		int a_host = -1;
-		int* a_device = nullptr;
-		ERROR_CHECK(oroMalloc( (oroDeviceptr*)&a_device, sizeof( int ) ));
-		ERROR_CHECK(oroMemset( (oroDeviceptr)a_device, 0, sizeof( int ) ));
-		const void* args[] = { &a_device };
-		ERROR_CHECK(oroModuleLaunchKernel( function, 1,1,1, 64,1,1, 0, stream, (void**)args, 0 ));
-
-		ERROR_CHECK(oroEventRecord( stop, stream ));
-
-		ERROR_CHECK(oroDeviceSynchronize());
-
-		ERROR_CHECK(oroStreamDestroy( stream ));
-		ERROR_CHECK(oroMemcpyDtoH( &a_host, (oroDeviceptr)a_device, sizeof( int ) ));
-		printf("a_host (expected 2016): %d\n", a_host);
-		ERROR_CHECK(oroFree( (oroDeviceptr)a_device ));
-
-		float milliseconds = 0.0f;
-		ERROR_CHECK(oroEventElapsedTime( &milliseconds, start, stop ));
-		printf( ">> kernel - %.5f ms\n", milliseconds );
-		ERROR_CHECK(oroEventDestroy( start ));
-		ERROR_CHECK(oroEventDestroy( stop ));
+		oroModule module;
+		ERROR_CHECK( oroModuleLoadData( &module, codec.data() ) );
+		ERROR_CHECK( oroModuleGetFunction( &function, module, funcName ) );
 	}
-	printf(">> done\n");
 
-	if ( testErrorFlag )
-		return OROCHI_TEST_RETCODE__ERROR;
-	return OROCHI_TEST_RETCODE__SUCCESS;
+	// Prepare host-side queues
+	using T = int;
+	std::vector<JobQueueHost<T>> hqs( MAX_JOB_TYPES );
+	for( int i = 0; i < MAX_JOB_TYPES; ++i )
+	{
+		hqs[i].dequeued_head = 0;
+		hqs[i].enqueued_tail = 2000; // enough to satisfy all reservations
+		hqs[i].capacity = QUEUE_CAPACITY;
+		for( int j = 0; j < QUEUE_CAPACITY; ++j )
+		{
+			hqs[i].jobs[j] = i * 100000 + j;
+		}
+	}
+
+	// Device allocation and H2D copy
+	void* dqs = nullptr;
+	size_t bytes = sizeof( JobQueueHost<T> ) * MAX_JOB_TYPES;
+	ERROR_CHECK( oroMalloc( (oroDeviceptr*)&dqs, bytes ) );
+	ERROR_CHECK( oroMemcpyHtoD( (oroDeviceptr)dqs, hqs.data(), bytes ) );
+
+	// Launch kernel
+	oroStream stream;
+	ERROR_CHECK( oroStreamCreate( &stream ) );
+
+	// Optional timing
+	oroEvent start, stop;
+	ERROR_CHECK( oroEventCreateWithFlags( &start, 0 ) );
+	ERROR_CHECK( oroEventCreateWithFlags( &stop, 0 ) );
+	ERROR_CHECK( oroEventRecord( start, stream ) );
+
+	void* args[] = { &dqs };
+	ERROR_CHECK( oroModuleLaunchKernel( function, BLOCKS, 1, 1, // grid
+										THREADS, 1, 1,			// block
+										0,						// sharedMemBytes
+										stream, (void**)args, nullptr ) );
+
+	ERROR_CHECK( oroEventRecord( stop, stream ) );
+	ERROR_CHECK( oroDeviceSynchronize() );
+
+	// Copy back results
+	ERROR_CHECK( oroMemcpyDtoH( hqs.data(), (oroDeviceptr)dqs, bytes ) );
+
+	// Verify dequeued_head (expected 960 for each queue)
+	bool ok = true;
+	for( int i = 0; i < MAX_JOB_TYPES; ++i )
+	{
+		uint32_t head = hqs[i].dequeued_head;
+		std::printf( "Queue %2d: dequeued_head = %u (expected 960)\n", i, head );
+		if( head != 960u ) ok = false;
+	}
+
+	float ms = 0.0f;
+	ERROR_CHECK( oroEventElapsedTime( &ms, start, stop ) );
+	std::printf( ">> kernel - %.5f ms\n", ms );
+
+	// Cleanup
+	ERROR_CHECK( oroEventDestroy( start ) );
+	ERROR_CHECK( oroEventDestroy( stop ) );
+	ERROR_CHECK( oroStreamDestroy( stream ) );
+	ERROR_CHECK( oroFree( (oroDeviceptr)dqs ) );
+
+	std::printf( "Result: %s\n", ok ? "PASS" : "FAIL" );
+	return ok ? 0 : -1;
 }
